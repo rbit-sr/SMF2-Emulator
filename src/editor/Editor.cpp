@@ -2,14 +2,15 @@
 //
 // usage: smf2_edit [level-file] [--assets DIR]
 //                  [--hold KEYS] [--window FROM TO]
-//                  [--screenshot FILE.bmp] [--tab 0|1|2] [--trail-lines]
+//                  [--screenshot FILE.bmp] [--tab 0|1|2] [--trails] [--trail-lines]
 //
 // --hold sets the keys held for Play and the trails (left, right, up, down,
 // carry, joined by '+', as smf2_play --hold); --window the trails' time window
 // in seconds. --screenshot draws a few frames (and waits for the
 // trails), saves the window as a BMP and quits; --tab opens the right panel on
-// Tiles (0), Objects (1) or Level (2); --trail-lines starts with the trails
-// drawn as lines. For checking changes to the editor.
+// Tiles (0), Objects (1) or Level (2); --trails starts with the trails shown
+// (they are off at first; T or the Trails button shows them), --trail-lines
+// with them drawn as lines. For checking changes to the editor.
 //
 // Not a clone of the game's own editor: a big zoomable level view on the left,
 // the tiles, objects and level settings on the right.
@@ -232,6 +233,7 @@ public:
         t0_ = std::max(0.0, t0);
         t1_ = std::max(t0_ + 0.2, t1);
     }
+    void setTrails(bool on) { trails_ = on; }
     void setTrailLines(bool on) { trailLines_ = on; }
     bool trailsPending() const { return trails_ && (job_.valid() || !run_); }
 
@@ -2035,7 +2037,7 @@ private:
     int suit_ = 1;
 
     // Trails (see simulateTrails()).
-    bool trails_ = true;
+    bool trails_ = false; // off at first: T, the Trails button or --trails
     std::array<bool, 3> show_{true, true, true}; // by Trail::Kind
     bool trailLines_ = false;           // paths as lines instead of hitboxes
     struct PathPoint {
@@ -2082,6 +2084,7 @@ int run(std::span<const std::string_view> args)
     int startTab = 0;
     smf2::Input startHold;
     bool trailLines = false;
+    bool trails = false;
     double window0 = 0, window1 = 10;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string_view arg = args[i];
@@ -2098,6 +2101,8 @@ int run(std::span<const std::string_view> args)
         } else if (arg == "--window" && i + 2 < args.size()) {
             window0 = numberArg(args[++i]);
             window1 = numberArg(args[++i]);
+        } else if (arg == "--trails") {
+            trails = true;
         } else if (arg == "--trail-lines") {
             trailLines = true;
         } else if (arg == "--tab" && hasValue) {
@@ -2150,6 +2155,7 @@ int run(std::span<const std::string_view> args)
         editor.setTab(startTab);
         editor.setHold(startHold);
         editor.setWindow(window0, window1);
+        editor.setTrails(trails);
         editor.setTrailLines(trailLines);
         int frames = 0;
 
