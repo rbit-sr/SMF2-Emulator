@@ -47,8 +47,18 @@ struct LevelCode {
     int at(int n, int col, int row) const;
     void set(int n, int col, int row, int graphic);
     // Changes a layer's size in tiles, keeping what is at the top-left (new
-    // cells are empty), and updates the header to match.
+    // cells are empty), and updates the header to match: extend() at the
+    // right and bottom.
     void resize(int n, int cols, int rows);
+    // Adds (> 0) or cuts (< 0) columns and rows at each side of layer n; new
+    // cells are empty, and the layer keeps at least 1 x 1 cells. What stays
+    // stays where it is in the level:
+    //   layer 1: the entrances and exits move with its cells, and layer 2's
+    //            offset too (it is placed relative to layer 1's corner);
+    //   layer 2: its offset changes by what is added or cut at the left / top.
+    // Entrances that were cut off move to the nearest edge; exits that were
+    // cut off are removed.
+    void extend(int n, int left, int top, int right, int bottom);
 };
 
 std::optional<LevelCode> parseLevelCodeExact(std::string_view code, std::string* error = nullptr);

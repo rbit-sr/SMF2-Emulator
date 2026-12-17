@@ -1405,9 +1405,56 @@ private:
             }
             y += 32;
         };
-        heading("Size (cells to the right and below are added or cut)");
+        // Add or cut cells at one edge; on layer 1 the entrances, exits and
+        // layer 2 move with its cells (LevelCode::extend), and the view too,
+        // so nothing seems to move.
+        auto edgeRows = [&](std::string_view name, int n) {
+            if (n == 2 && (level_.width2 <= 0 || level_.height2 <= 0)) return;
+            struct Side {
+                std::string_view name, what;
+                int left, top, right, bottom;
+            };
+            static constexpr std::array<Side, 4> kSides{{
+                {"Left", "column", 1, 0, 0, 0},
+                {"Right", "column", 0, 0, 1, 0},
+                {"Top", "row", 0, 1, 0, 0},
+                {"Bottom", "row", 0, 0, 0, 1},
+            }};
+            text(x, y + 4, name);
+            const int step = (g_ui.mods & GLFW_MOD_SHIFT) ? 10 : 1;
+            for (size_t i = 0; i < kSides.size(); ++i) {
+                const Side& s = kSides[i];
+                const float sx = x + 110 + static_cast<float>(i % 2) * 150, sy = y + static_cast<float>(i / 2) * 32;
+                text(sx, sy + 4, s.name, kDim);
+                const std::string tip = std::format("Cut (-) or add (+) a {} at the {} edge (Shift: 10)", s.what,
+                                                    i < 2 ? (i == 0 ? "left" : "right") : (i == 2 ? "top" : "bottom"));
+                int by = 0;
+                if (button(sx + 62, sy, 30, 26, "-", false, tip)) by = -step;
+                if (button(sx + 96, sy, 30, 26, "+", false, tip)) by = step;
+                if (by == 0) continue;
+                snapshot();
+                level_.extend(n, s.left * by, s.top * by, s.right * by, s.bottom * by);
+                if (n == 1) { // the cells moved in the level: so does the view
+                    viewX_ += s.left * by * smf2::kTileSize;
+                    viewY_ += s.top * by * smf2::kTileSize;
+                }
+                if (exSel_ >= level_.exits.size()) {
+                    exSel_ = 0;
+                    exitSelected_ = false;
+                }
+                flash(std::format("Layer {}: {} {}{} {} at the {} (now {} x {})", n, std::abs(by), s.what,
+                                  std::abs(by) == 1 ? "" : "s", by > 0 ? "added" : "cut", s.name,
+                                  level_.layerWidth(n), level_.layerHeight(n)));
+            }
+            y += 64;
+        };
+        heading("Size (the fields add or cut cells at the right and bottom)");
         sizeRow("Layer 1", 1);
         sizeRow("Layer 2", 2);
+        y += 4;
+        heading("Grow or shrink at an edge (Shift: 10 cells)");
+        edgeRows("Layer 1", 1);
+        edgeRows("Layer 2", 2);
         y += 8;
 
         auto stepper = [&](std::string_view name, size_t index, int lo, int hi, std::string_view note) {

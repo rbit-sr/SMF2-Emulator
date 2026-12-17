@@ -306,6 +306,41 @@ void testParsesLevelCode()
     check(!parseLevelCode("&too&few&").has_value());
 }
 
+void testLevelCodeExtend()
+{
+    println("grows and cuts a level at any side, keeping the rest in place");
+    // Layer 1: 3 x 2 cells; layer 2: 3 x 2 at (10, 20); an entrance at (20, 0)
+    // and an exit in cell (2, 0).
+    auto l = parseLevelCodeExact("&N&D&A&M&1,5,0,60,40,0,0,3,60,40,10,20,2,1,&0,20,0,1,&2,0,6,0,&"
+                                 "1,2,3,4,5,6,&7,8,9,10,11,12,&");
+    check(l.has_value());
+    if (!l) return;
+    // A column and a row added at the left and top, a column cut at the right.
+    l->extend(1, 1, 1, -1, 0);
+    checkEq(l->width, 3);
+    checkEq(l->height, 3);
+    checkEq(l->header[3], 60.0);
+    checkEq(l->header[4], 60.0);
+    const std::vector<int> layer1{0, 0, 0, 0, 1, 2, 0, 4, 5};
+    check(l->layer1 == layer1);
+    checkEq(l->entrances[0][1], 40.0); // moved with the cells
+    checkEq(l->entrances[0][2], 20.0);
+    checkEq(l->exits.size(), 0);         // its cell was cut off
+    checkEq(l->header[10], 30.0);        // layer 2 stays over the same cells
+    checkEq(l->header[11], 40.0);
+    // Layer 2: its left column cut; its offset keeps the rest where it was.
+    l->extend(2, -1, 0, 0, 0);
+    checkEq(l->width2, 2);
+    const std::vector<int> layer2{8, 9, 11, 12};
+    check(l->layer2 == layer2);
+    checkEq(l->header[10], 50.0);
+    checkEq(l->header[8], 40.0);
+    // Never below one cell.
+    l->extend(1, -5, -5, -5, -5);
+    checkEq(l->width, 1);
+    checkEq(l->height, 1);
+}
+
 void testLevelCodeRoundTrip()
 {
     println("keeps a level code exactly for editing (parse, edit, write back)");
@@ -654,6 +689,7 @@ int main()
     testPipeToOtherLevel();
     testParsesLevelCode();
     testLevelCodeRoundTrip();
+    testLevelCodeExtend();
     testParsesRealLevelScript();
     testStompGoomba();
     testStompKoopa();

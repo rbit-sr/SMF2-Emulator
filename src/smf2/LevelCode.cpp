@@ -81,16 +81,48 @@ void LevelCode::set(int n, int col, int row, int graphic)
 
 void LevelCode::resize(int n, int cols, int rows)
 {
-    cols = std::max(1, cols);
-    rows = std::max(1, rows);
+    extend(n, 0, 0, std::max(1, cols) - layerWidth(n), std::max(1, rows) - layerHeight(n));
+}
+
+void LevelCode::extend(int n, int left, int top, int right, int bottom)
+{
     const int w = layerWidth(n), h = layerHeight(n);
+    // At least one cell: what is cut beyond that comes off the right / bottom.
+    const int cols = std::max(1, w + left + right), rows = std::max(1, h + top + bottom);
+
     std::vector<int> next(static_cast<size_t>(cols) * rows, 0);
-    const auto keep = static_cast<size_t>(std::min(cols, w));
-    for (int r = 0; r < std::min(rows, h); ++r)
-        std::ranges::copy_n(layer(n).begin() + static_cast<ptrdiff_t>(r) * w, static_cast<ptrdiff_t>(keep),
-                            next.begin() + static_cast<ptrdiff_t>(r) * cols);
+    const std::vector<int>& old = layer(n);
+    for (int r = std::max(0, -top); r < h && r + top < rows; ++r) {
+        const int c0 = std::max(0, -left), c1 = std::min(w, cols - left); // the old columns that stay
+        if (c0 >= c1) continue;
+        std::ranges::copy(old.begin() + static_cast<ptrdiff_t>(r) * w + c0, old.begin() + static_cast<ptrdiff_t>(r) * w + c1,
+                          next.begin() + static_cast<ptrdiff_t>(r + top) * cols + (c0 + left));
+    }
     layer(n) = std::move(next);
     if (header.size() < 14) header.resize(14, 0);
+
+    const double dx = static_cast<double>(left) * kTile, dy = static_cast<double>(top) * kTile;
+    if (n == 2) {
+        // Layer 2's cells stay over the same place in layer 1.
+        header[10] -= dx;
+        header[11] -= dy;
+    } else {
+        if (width2 > 0 && height2 > 0) { // layer 2 stays over the same cells of layer 1
+            header[10] += dx;
+            header[11] += dy;
+        }
+        for (auto& e : entrances) { // [action, x px, y px, facing]; Mario is 1 x 2 cells
+            e[1] = std::clamp(e[1] + dx, 0.0, static_cast<double>(cols - 1) * kTile);
+            e[2] = std::clamp(e[2] + dy, 0.0, static_cast<double>(std::max(0, rows - 2)) * kTile);
+        }
+        for (auto& e : exits) { // [tile x, tile y, kind, target]
+            e[0] += left;
+            e[1] += top;
+        }
+        std::erase_if(exits, [&](const std::array<double, 4>& e) {
+            return e[0] < 0 || e[1] < 0 || e[0] >= cols || e[1] >= rows;
+        });
+    }
     if (n == 2) {
         width2 = cols;
         height2 = rows;
