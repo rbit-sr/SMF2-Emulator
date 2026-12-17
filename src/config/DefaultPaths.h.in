@@ -1,0 +1,41 @@
+// Where smf2_play, smf2_edit and smf2_launcher look for the game files when
+// not told otherwise. CMake writes DefaultPaths.h from this file
+// (configure_file in CMakeLists.txt).
+//
+// A release (package.ps1) has them next to the programs: SMF2/, levels/ and
+// ffmpeg.exe in the working directory are used when they are there; else the
+// ones in the project folder (a development build, run from build/Release).
+#pragma once
+
+#include <filesystem>
+#include <string_view>
+
+namespace smf2::config {
+
+// In the project folder.
+constexpr std::string_view kProjectDir = "@CMAKE_SOURCE_DIR@";
+
+// relative (to the working directory) if it is there, else the same in the
+// project folder; absolute either way, so the programs the launcher starts
+// find it too.
+inline std::filesystem::path localOrProject(std::string_view relative)
+{
+    std::error_code ec;
+    const std::filesystem::path local = std::filesystem::absolute(relative, ec);
+    if (!ec && std::filesystem::exists(local, ec)) return local;
+    return std::filesystem::path{kProjectDir} / relative;
+}
+
+// The decompiled game, or a folder of versions of it (SMF2/v2.1/): see
+// common/GameDir.h, which picks the version.
+inline std::filesystem::path defaultGameDir() { return localOrProject("SMF2"); }
+// The level the editor opens (and smf2_play plays without one): level.txt in
+// the levels folder.
+inline std::filesystem::path defaultLevelFile() { return localOrProject("levels") / "level.txt"; }
+inline std::filesystem::path defaultFfmpeg() { return localOrProject("ffmpeg.exe"); }
+
+// Where every program keeps the texture atlas it packs from the assets (see
+// render/GlRenderer.h), relative to the working directory: it is not an option.
+constexpr std::string_view kAtlasCache = "cache/smf2_atlas.cache";
+
+} // namespace smf2::config

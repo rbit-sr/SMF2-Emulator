@@ -1,0 +1,32 @@
+# Build output (CMake's build folder, release zips in build/package)
+/build/
+/out/
+.vs/
+CMakeUserPresets.json
+
+# What the programs write as they run: the atlas cache, recordings
+cache/
+*.mp4
+smf2_launcher.cfg
+
+# Level codes being worked on
+/levels/
+
+# The decompiled game (scripts, sprites, sounds, the SWF): not ours to share,
+# and large. Put it in SMF2/<version>/ to run the programs (see
+# src/config/DefaultPaths.h.in and src/common/GameDir.h).
+/SMF2/
+
+# Third-party program for recording, downloaded separately
+/ffmpeg.exe
+
+# Prebuilt libraries the x64 build does not link (32-bit GLEW, the GLFW DLL
+# and its other variants)
+lib/Release/Win32/
+lib/Release/x64/glew32.lib
+lib-vc2022/glfw3.dll
+lib-vc2022/glfw3_mt.lib
+lib-vc2022/glfw3dll.lib
+
+# Local tool state
+.claude/
