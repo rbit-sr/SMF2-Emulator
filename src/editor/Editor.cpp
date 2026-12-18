@@ -22,6 +22,12 @@
 //   Alt + left: pick the graphic under the cursor
 // Tools
 //   B pencil   R rectangle   F fill (connected cells of one graphic)
+//   M select: drag to mark a region of the layer (tiles and objects, and the
+//              exits on them), drag inside it to move it (Ctrl: a copy of
+//              it). Ctrl+C / Ctrl+X / Ctrl+V copy, cut and paste it (at the
+//              cursor), Delete clears it, Ctrl+A marks the whole layer;
+//              Escape or right-click: none. Empty cells moved or pasted leave
+//              what is under them.
 //   I pick     E entrances and exits: click one to select it (and drag it),
 //              click elsewhere to move the selected one there, Shift+click to
 //              add an entrance, right-click one to delete it. Entrances snap to
@@ -176,7 +182,7 @@ void onKey(GLFWwindow*, int key, int, int action, int mods)
 // The editor
 // ---------------------------------------------------------------------------
 
-enum class Tool { Pencil, Rect, Fill, Pick, Entrance };
+enum class Tool { Pencil, Rect, Fill, Pick, Entrance, Select };
 
 constexpr std::array<std::string_view, 4> kSuitNames{"small", "big", "fire", "cape"}; // suits 1..4
 
@@ -267,6 +273,17 @@ public:
     }
 
 private:
+    // A region of a layer's cells, and cells copied out of one (Select tool).
+    struct Region {
+        int layer = 1, c0 = 0, r0 = 0, cols = 0, rows = 0;
+        bool contains(int c, int r) const { return c >= c0 && r >= r0 && c < c0 + cols && r < r0 + rows; }
+    };
+    struct Clip {
+        int cols = 0, rows = 0;
+        std::vector<int> cells;                       // row-major; 0: empty (leaves what is under it)
+        std::vector<std::array<double, 4>> exits;     // layer 1's, relative to the top-left cell
+    };
+
     // --- Layout --------------------------------------------------------------
     static constexpr int kPanelW = 440, kToolbarH = 44, kStatusH = 26, kTabsH = 40, kTimelineH = 72;
 
@@ -498,7 +515,7 @@ private:
     {
         selected_ = g;
         tab_ = smf2::isObjectGraphic(g) ? 1 : (tab_ == 1 ? 0 : tab_);
-        if (tool_ == Tool::Pick || tool_ == Tool::Entrance) tool_ = Tool::Pencil;
+        if (tool_ == Tool::Pick || tool_ == Tool::Entrance || tool_ == Tool::Select) tool_ = Tool::Pencil;
     }
 
     static std::string describe(int g)
@@ -518,6 +535,7 @@ private:
                 if (k.key == GLFW_KEY_ESCAPE) focus_.clear();
                 continue;
             }
+            if (floating_) continue; // a region is being dragged: it is dropped first
             if (ctrl) {
                 switch (k.key) {
                 case GLFW_KEY_Z: shift ? redo() : undo(); break;
@@ -530,6 +548,10 @@ private:
                 case GLFW_KEY_N:
                     if (confirmDiscard()) newLevel();
                     break;
+                case GLFW_KEY_C: copySelection(false); break;
+                case GLFW_KEY_X: copySelection(true); break;
+                case GLFW_KEY_V: paste(); break;
+                case GLFW_KEY_A: selectAll(); break;
                 default: break;
                 }
                 continue;
@@ -539,6 +561,8 @@ private:
             case GLFW_KEY_R: tool_ = Tool::Rect; break;
             case GLFW_KEY_F: tool_ = Tool::Fill; break;
             case GLFW_KEY_I: tool_ = Tool::Pick; break;
+            case GLFW_KEY_M: tool_ = Tool::Select; break;
+            case GLFW_KEY_DELETE: deleteSelection(); break;
             case GLFW_KEY_E: tool_ = Tool::Entrance; break;
             case GLFW_KEY_L: switchLayer(); break;
             case GLFW_KEY_H: showOther_ = !showOther_; break;
@@ -551,7 +575,8 @@ private:
             case GLFW_KEY_F5: play(shift); break;
             case GLFW_KEY_ESCAPE:
                 rectDrag_ = false;
-                holdMenu_ = false;
+                if (holdMenu_) holdMenu_ = false;
+                else if (!floating_) sel_.reset();
                 break;
             case GLFW_KEY_LEFT_BRACKET:
             case GLFW_KEY_RIGHT_BRACKET: {
@@ -789,6 +814,8 @@ private:
             label(x, y - font_.lineHeight() - 2, name);
         }
 
+        drawSelection();
+
         // What the tool will do.
         if (rectDrag_ && hoverCell_) {
             const int c0 = std::min(rectC_, hoverCell_->first), c1 = std::max(rectC_, hoverCell_->first);
@@ -855,6 +882,10 @@ private:
             entranceInput(over);
             return;
         }
+        if (tool_ == Tool::Select && !alt) {
+            selectInput(over);
+            return;
+        }
         for (const int b : {0, 1}) {
             if (!(over && g_ui.pressed[b] && hoverCell_)) continue;
             const auto [c, r] = *hoverCell_;
@@ -883,7 +914,8 @@ private:
                 break;
             case Tool::Fill: fill(c, r, value); break;
             case Tool::Pick: pick(c, r); break;
-            case Tool::Entrance: break; // handled by entranceInput()
+            case Tool::Entrance: // handled by entranceInput()
+            case Tool::Select: break; // and selectInput()
             }
         }
         if (stroking_) {
@@ -904,6 +936,186 @@ private:
                     for (int c = c0; c <= c1; ++c) setCell(c, r, rectValue_);
             }
         }
+    }
+
+    // --- Selection (the Select tool) ---------------------------------------------------
+    // A region of one layer's cells (tiles and objects alike) can be marked,
+    // dragged somewhere else (or a copy of it, with Ctrl), copied, cut, pasted
+    // and cleared. Exits on its cells (layer 1) go with them; entrances stay.
+    // Empty cells in what is moved or pasted leave what is under them.
+
+    // The cell under screen (mx, my) in layer n, also outside the layer.
+    std::pair<int, int> rawCellAt(double mx, double my, int n) const
+    {
+        const double lx = viewX_ + (mx - view_.x) / zoom_ - layerOffX(n);
+        const double ly = viewY_ + (my - view_.y) / zoom_ - layerOffY(n);
+        return {static_cast<int>(std::floor(lx / smf2::kTileSize)), static_cast<int>(std::floor(ly / smf2::kTileSize))};
+    }
+
+    // The part of g inside its layer; nullopt if none is.
+    std::optional<Region> clipped(Region g) const
+    {
+        const int c1 = std::min(g.c0 + g.cols, level_.layerWidth(g.layer)), r1 = std::min(g.r0 + g.rows, level_.layerHeight(g.layer));
+        g.c0 = std::max(0, g.c0);
+        g.r0 = std::max(0, g.r0);
+        g.cols = c1 - g.c0;
+        g.rows = r1 - g.r0;
+        if (g.cols <= 0 || g.rows <= 0) return std::nullopt;
+        return g;
+    }
+
+    static bool exitIn(const std::array<double, 4>& e, const Region& g)
+    {
+        return std::isfinite(e[0]) && std::isfinite(e[1]) && g.contains(static_cast<int>(e[0]), static_cast<int>(e[1]));
+    }
+
+    Clip copyRegion(const Region& g) const
+    {
+        Clip k{g.cols, g.rows, std::vector<int>(static_cast<size_t>(g.cols) * g.rows, 0), {}};
+        for (int r = 0; r < g.rows; ++r)
+            for (int c = 0; c < g.cols; ++c)
+                k.cells[static_cast<size_t>(r) * g.cols + c] = std::max(0, level_.at(g.layer, g.c0 + c, g.r0 + r));
+        if (g.layer == 1)
+            for (const auto& e : level_.exits)
+                if (exitIn(e, g)) k.exits.push_back({e[0] - g.c0, e[1] - g.r0, e[2], e[3]});
+        return k;
+    }
+
+    // Empties g's cells (and removes the exits on them). No undo step.
+    void clearRegion(const Region& g)
+    {
+        for (int r = 0; r < g.rows; ++r)
+            for (int c = 0; c < g.cols; ++c) level_.set(g.layer, g.c0 + c, g.r0 + r, 0);
+        if (g.layer == 1) std::erase_if(level_.exits, [&](const auto& e) { return exitIn(e, g); });
+        if (exSel_ >= level_.exits.size()) {
+            exSel_ = 0;
+            exitSelected_ = false;
+        }
+    }
+
+    // Puts k's cells with its top-left at (c0, r0) of layer n: what falls
+    // outside the layer is dropped, empty cells leave what is there. No undo step.
+    void stamp(const Clip& k, int n, int c0, int r0)
+    {
+        const Region bounds{n, 0, 0, level_.layerWidth(n), level_.layerHeight(n)};
+        for (int r = 0; r < k.rows; ++r)
+            for (int c = 0; c < k.cols; ++c)
+                if (const int v = k.cells[static_cast<size_t>(r) * k.cols + c]; v > 0 && bounds.contains(c0 + c, r0 + r))
+                    level_.set(n, c0 + c, r0 + r, v);
+        if (n != 1) return;
+        for (const auto& e : k.exits) {
+            const std::array<double, 4> moved{e[0] + c0, e[1] + r0, e[2], e[3]};
+            if (!exitIn(moved, bounds)) continue;
+            std::erase_if(level_.exits, [&](const auto& x) { return x[0] == moved[0] && x[1] == moved[1]; }); // one per cell
+            level_.exits.push_back(moved);
+        }
+    }
+
+    void selectInput(bool over)
+    {
+        if (sel_ && sel_->layer != layer_ && !floating_) sel_.reset(); // the layer was switched
+        const auto raw = rawCellAt(g_ui.mx, g_ui.my, layer_);
+        if (over && g_ui.pressed[1] && !floating_) sel_.reset();
+        if (over && g_ui.pressed[0] && hoverCell_ && !floating_) {
+            if (sel_ && sel_->contains(raw.first, raw.second)) {
+                movePending_ = true; // a drag moves it, once the mouse is on another cell
+                moveCopy_ = ctrlHeld();
+                pressCell_ = raw;
+                grab_ = {raw.first - sel_->c0, raw.second - sel_->r0};
+            } else {
+                marking_ = true;
+                pressCell_ = *hoverCell_;
+                sel_ = Region{layer_, hoverCell_->first, hoverCell_->second, 1, 1};
+            }
+        }
+        if (marking_) {
+            // From the pressed cell to the one under the mouse, kept in the layer.
+            const int c = std::clamp(raw.first, 0, level_.layerWidth(layer_) - 1);
+            const int r = std::clamp(raw.second, 0, level_.layerHeight(layer_) - 1);
+            sel_ = Region{layer_, std::min(c, pressCell_.first), std::min(r, pressCell_.second),
+                          std::abs(c - pressCell_.first) + 1, std::abs(r - pressCell_.second) + 1};
+            if (!g_ui.down[0]) marking_ = false;
+        }
+        if (movePending_ && g_ui.down[0] && raw != pressCell_ && sel_) {
+            movePending_ = false;
+            snapshot();
+            floating_ = copyRegion(*sel_);
+            if (!moveCopy_) clearRegion(*sel_);
+        }
+        if (!g_ui.down[0]) movePending_ = false;
+        if (floating_ && sel_) {
+            sel_->c0 = raw.first - grab_.first;
+            sel_->r0 = raw.second - grab_.second;
+            if (!g_ui.down[0]) { // dropped
+                stamp(*floating_, sel_->layer, sel_->c0, sel_->r0);
+                floating_.reset();
+                sel_ = clipped(*sel_);
+                flash(moveCopy_ ? "Copied here" : "Moved here");
+            }
+        }
+    }
+
+    // The region, and what is being moved, over the level.
+    void drawSelection()
+    {
+        if (!sel_ || sel_->layer != layer_ || (tool_ != Tool::Select && !floating_)) return;
+        const float z = static_cast<float>(zoom_);
+        const double ox = layerOffX(layer_), oy = layerOffY(layer_);
+        const Region& g = *sel_;
+        if (floating_)
+            for (int r = 0; r < floating_->rows; ++r)
+                for (int c = 0; c < floating_->cols; ++c)
+                    if (const int v = floating_->cells[static_cast<size_t>(r) * floating_->cols + c]; v > 0)
+                        drawCell(v, sx(ox + (g.c0 + c) * smf2::kTileSize), sy(oy + (g.r0 + r) * smf2::kTileSize), z, 0.85f,
+                                 g.c0 + c);
+        const float x = sx(ox + g.c0 * smf2::kTileSize), y = sy(oy + g.r0 * smf2::kTileSize);
+        const float w = static_cast<float>(g.cols) * smf2::kTileSize * z, h = static_cast<float>(g.rows) * smf2::kTileSize * z;
+        r_.fillRect(x, y, w, h, withAlpha(kSelect, floating_ ? 0.06f : 0.12f));
+        outline(x - 1, y - 1, w + 2, h + 2, kBack, 1); // so it shows on the sky too
+        outline(x, y, w, h, kSelect, 2);
+        label(x, y + h + 2, std::format("{} x {}", g.cols, g.rows));
+    }
+
+    void copySelection(bool cut)
+    {
+        if (!sel_ || sel_->layer != layer_ || floating_) return flash("Select a region first (Select tool, M)");
+        clipboard_ = copyRegion(*sel_);
+        if (cut) {
+            snapshot();
+            clearRegion(*sel_);
+        }
+        flash(std::format("{} {} x {} cells", cut ? "Cut" : "Copied", sel_->cols, sel_->rows));
+    }
+
+    // The clipboard at the cell under the mouse (else the view's top-left),
+    // selected so it can be dragged on.
+    void paste()
+    {
+        if (clipboard_.cells.empty()) return flash("Nothing copied yet (Ctrl+C)");
+        if (floating_) return;
+        const auto at = hoverCell_ ? *hoverCell_ : rawCellAt(view_.x, view_.y, layer_);
+        const int c0 = std::clamp(at.first, 0, std::max(0, level_.layerWidth(layer_) - 1));
+        const int r0 = std::clamp(at.second, 0, std::max(0, level_.layerHeight(layer_) - 1));
+        snapshot();
+        stamp(clipboard_, layer_, c0, r0);
+        sel_ = clipped(Region{layer_, c0, r0, clipboard_.cols, clipboard_.rows});
+        tool_ = Tool::Select;
+        flash(std::format("Pasted {} x {} cells: drag them on", clipboard_.cols, clipboard_.rows));
+    }
+
+    void deleteSelection()
+    {
+        if (!sel_ || sel_->layer != layer_ || floating_) return;
+        snapshot();
+        clearRegion(*sel_);
+        flash(std::format("Cleared {} x {} cells", sel_->cols, sel_->rows));
+    }
+
+    void selectAll()
+    {
+        if (floating_) return;
+        sel_ = clipped(Region{layer_, 0, 0, level_.layerWidth(layer_), level_.layerHeight(layer_)});
+        tool_ = Tool::Select;
     }
 
     // --- Entrances -------------------------------------------------------------------
@@ -1159,7 +1371,7 @@ private:
             Tool tool;
             std::string_view name, tip;
         };
-        static constexpr std::array<ToolButton, 5> kTools{{
+        static constexpr std::array<ToolButton, 6> kTools{{
             {Tool::Pencil, "Pencil", "Draw cells (B). Right button erases."},
             {Tool::Rect, "Rectangle", "Fill a rectangle (R). Right button erases one."},
             {Tool::Fill, "Fill", "Fill connected cells of one graphic (F)"},
@@ -1167,6 +1379,9 @@ private:
             {Tool::Entrance, "Entrances",
              "Entrances and exits (E): click one to select it and drag it, click elsewhere to move the selected one "
              "there, Shift+click to add an entrance, right-click one to delete it. Ctrl: place to the pixel"},
+            {Tool::Select, "Select",
+             "Select a region (M): drag to mark it, drag it to move it (Ctrl: a copy). Ctrl+C / X / V copy, cut, paste; "
+             "Delete clears it; Ctrl+A all; right-click or Escape: none"},
         }};
         for (const ToolButton& t : kTools)
             if (btn(t.name, tool_ == t.tool, t.tip)) tool_ = t.tool;
@@ -1578,9 +1793,10 @@ private:
         y = drawExits(x, y, w);
 
         heading("Mouse and keys");
-        static constexpr std::array<std::string_view, 8> kHelp{"Left: draw   Right: erase   Alt+left: pick",
+        static constexpr std::array<std::string_view, 9> kHelp{"Left: draw   Right: erase   Alt+left: pick",
                                                                "Wheel: zoom   Middle or Space+left drag, W A S D: pan",
                                                                "B pencil  R rectangle  F fill  I pick  E entrances/exits",
+                                                               "M select: drag it to move (Ctrl: copy)  Ctrl+C/X/V  Del",
                                                                "L layer  H other layer  G grid  Home fit",
                                                                "T trails   V hitboxes / lines   Left / Right: window",
                                                                "Ctrl+Z / Ctrl+Y undo / redo",
@@ -2057,6 +2273,14 @@ private:
     double zoom_ = 2, viewX_ = 0, viewY_ = 0;
     bool fitPending_ = true;
     std::optional<std::pair<int, int>> hoverCell_;
+    // The Select tool: the marked region, what is being moved (lifted out of
+    // the level while the mouse drags it) and the clipboard.
+    std::optional<Region> sel_;
+    std::optional<Clip> floating_; // lifted while dragging
+    Clip clipboard_;
+    bool marking_ = false;   // dragging out a new region
+    bool movePending_ = false, moveCopy_ = false; // pressed in the region; moves once the mouse leaves the cell
+    std::pair<int, int> pressCell_{}, grab_{};
     bool panning_ = false;
     int panButton_ = 2;
     double panMx_ = 0, panMy_ = 0, panVX_ = 0, panVY_ = 0;
