@@ -21,6 +21,7 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <ranges>
 #include <span>
 #include <stdexcept>
@@ -291,6 +292,47 @@ std::uint64_t hashImage(const Image& img)
 
 bool sameImage(const Image& a, const Image& b) { return a.w == b.w && a.h == b.h && a.rgba == b.rgba; }
 
+// The box (x0, y0, x1, y1, inclusive) of the pixels where two images of the
+// same size differ; nullopt if they are the same.
+std::optional<std::array<int, 4>> diffBox(const Image& a, const Image& b)
+{
+    std::array<int, 4> box{a.w, a.h, -1, -1};
+    for (int y = 0; y < a.h; ++y)
+        for (int x = 0; x < a.w; ++x) {
+            const size_t i = (static_cast<size_t>(y) * a.w + x) * 4;
+            if (!std::equal(&a.rgba[i], &a.rgba[i] + 4, &b.rgba[i])) {
+                box[0] = std::min(box[0], x);
+                box[1] = std::min(box[1], y);
+                box[2] = std::max(box[2], x);
+                box[3] = std::max(box[3], y);
+            }
+        }
+    if (box[2] < 0) return std::nullopt;
+    return box;
+}
+
+// Whether `top` drawn over `base` at (ox, oy) gives `want` there (the rest of
+// want is base's already). Straight alpha; a little slack for rounding.
+bool composesTo(const Image& base, const Image& top, int ox, int oy, const Image& want)
+{
+    for (int y = 0; y < top.h; ++y)
+        for (int x = 0; x < top.w; ++x) {
+            const unsigned char* t = &top.rgba[(static_cast<size_t>(y) * top.w + x) * 4];
+            const size_t i = (static_cast<size_t>(y + oy) * base.w + (x + ox)) * 4;
+            const unsigned char* b = &base.rgba[i];
+            const unsigned char* w = &want.rgba[i];
+            const double ta = t[3] / 255.0, ba = b[3] / 255.0;
+            const double oa = ta + ba * (1 - ta);
+            if (std::abs(oa * 255 - w[3]) > 2) return false;
+            if (oa <= 0) continue;
+            for (int c = 0; c < 3; ++c) {
+                const double v = (t[c] * ta + b[c] * ba * (1 - ta)) / oa;
+                if (std::abs(v - w[c]) > 3) return false;
+            }
+        }
+    return true;
+}
+
 } // namespace
 
 int GlRenderer::newPage()
@@ -535,7 +577,10 @@ std::unique_ptr<GlRenderer::Sprite> GlRenderer::loadSprite(const SpriteInfo& inf
         f = enter(f % n + 1, stopped);
     }
 
-    if (info.named) findNested(*s, info, files.images);
+    if (info.named) {
+        findNested(*s, info, files.images);
+        findNestedOver(*s, info, files.images);
+    }
     return s;
 }
 
@@ -632,6 +677,50 @@ void GlRenderer::findNested(Sprite& s, const SpriteInfo& info, std::span<const I
     }
 }
 
+void GlRenderer::findNestedOver(Sprite& s, const SpriteInfo& info, std::span<const Image> images)
+{
+    if (!candidatesBuilt_) buildCandidates();
+    // A frame that is an earlier frame with an unnamed animation placed on
+    // top (Tyle319's sand over the ground): the earlier frame is drawn under
+    // the animation. The clip must cover every pixel that changed.
+    for (size_t f = 1; f < images.size(); ++f) {
+        if ((!s.nested.empty() && s.nested[f].clip) || images[f].w == 0) continue;
+        for (size_t g = 0; g < f; ++g) {
+            if (images[g].w != images[f].w || images[g].h != images[f].h) continue;
+            if (!s.nested.empty() && s.nested[g].clip) continue;
+            const auto box = diffBox(images[g], images[f]);
+            if (!box) continue;
+            const int bw = (*box)[2] - (*box)[0] + 1, bh = (*box)[3] - (*box)[1] + 1;
+            const Candidate* best = nullptr;
+            int bestX = 0, bestY = 0;
+            for (const Candidate& c : candidates_) {
+                if (c.info->id >= info.id || (best && c.info->id <= best->info->id)) continue;
+                if (c.crop.w < bw || c.crop.h < bh || c.crop.w > images[f].w || c.crop.h > images[f].h) continue;
+                for (int oy = std::max(0, (*box)[3] + 1 - c.crop.h); oy <= std::min((*box)[1], images[f].h - c.crop.h); ++oy)
+                    for (int ox = std::max(0, (*box)[2] + 1 - c.crop.w); ox <= std::min((*box)[0], images[f].w - c.crop.w); ++ox)
+                        if (!best || c.info->id > best->info->id)
+                            if (composesTo(images[g], c.crop, ox, oy, images[f])) {
+                                best = &c;
+                                bestX = ox;
+                                bestY = oy;
+                            }
+            }
+            if (!best) continue;
+            const Sprite* clip = spriteById(best->info->id);
+            if (!clip) continue;
+            Nested nest;
+            nest.clip = clip;
+            nest.clipId = best->info->id;
+            nest.dx = bestX - best->cropX;
+            nest.dy = bestY - best->cropY;
+            nest.under = static_cast<int>(g) + 1;
+            if (s.nested.empty()) s.nested.resize(images.size());
+            s.nested[f] = nest;
+            break;
+        }
+    }
+}
+
 const GlRenderer::Sprite* GlRenderer::tileSprite(int graph)
 {
     if (graph <= 0) return nullptr;
@@ -656,7 +745,7 @@ namespace {
 // Bump whenever what is cached changes meaning (the Region or Sprite fields,
 // how frames are trimmed, timelines, nesting, the known origins in
 // loadSprite()...): caches of other versions are rebuilt.
-constexpr std::uint32_t kCacheVersion = 6; // bump whenever what loadSprite() works out changes (3: blank-frame-1 candidates, mirrored blank frames; 4: piranha plant origins; 5: bullet origin; 6: origins from the SWF)
+constexpr std::uint32_t kCacheVersion = 7; // bump whenever what loadSprite() works out changes (3: blank-frame-1 candidates, mirrored blank frames; 4: piranha plant origins; 5: bullet origin; 6: origins from the SWF; 7: animations placed over another frame)
 constexpr std::string_view kCacheMagic = "SMF2ATLS";
 
 struct Fnv {
@@ -870,6 +959,7 @@ void GlRenderer::writeCache(const std::filesystem::path& file, std::uint64_t fin
                 put(out, static_cast<std::uint8_t>(n.flip));
                 put(out, static_cast<std::int32_t>(n.dx));
                 put(out, static_cast<std::int32_t>(n.dy));
+                put(out, static_cast<std::int32_t>(n.under));
             }
             put(out, static_cast<std::uint32_t>(s->timeline.size()));
             for (const int v : s->timeline) put(out, static_cast<std::int32_t>(v));
@@ -956,9 +1046,11 @@ bool GlRenderer::readCache(const std::filesystem::path& file, std::uint64_t fing
         if (nested != 0 && nested != frames) return false;
         s->nested.resize(nested);
         for (Nested& n : s->nested) {
-            std::int32_t clipId = 0, dx = 0, dy = 0;
+            std::int32_t clipId = 0, dx = 0, dy = 0, under = 0;
             std::uint8_t flip = 0;
-            if (!get(in, clipId) || !get(in, flip) || !get(in, dx) || !get(in, dy)) return false;
+            if (!get(in, clipId) || !get(in, flip) || !get(in, dx) || !get(in, dy) || !get(in, under)) return false;
+            if (under < 0 || under > static_cast<std::int32_t>(frames)) return false;
+            n.under = under;
             n.clipId = clipId;
             n.flip = flip != 0;
             n.dx = dx;
@@ -1514,6 +1606,10 @@ void GlRenderer::blit(const Sprite& s, int frame, float x, float y, float boxW, 
     if (!s.nested.empty()) {
         const Nested& n = s.nested[static_cast<size_t>(f - 1)];
         if (n.clip) {
+            if (n.under > 0) {
+                const Region& u = s.frames[static_cast<size_t>(n.under - 1)];
+                if (u.w > 0) image(u, px, py, alpha);
+            }
             const int nf = n.clip->frameAfter(age);
             const Region& nr = n.clip->frames[static_cast<size_t>(std::clamp(nf, 1, static_cast<int>(n.clip->frames.size())) - 1)];
             if (nr.w > 0) image(nr, px + n.dx, py + n.dy, alpha, n.flip);

@@ -138,6 +138,7 @@ private:
         int clipId = 0;              // its DefineSprite id
         bool flip = false;           // placed mirrored (facing the other way)
         int dx = 0, dy = 0;          // its PNG's top-left in the parent PNG
+        int under = 0;               // > 0: this frame of the parent is drawn first (the clip is on top of it)
     };
     struct Sprite {
         std::vector<Region> frames; // index 0 is Flash frame 1
@@ -204,6 +205,7 @@ private:
     const Sprite* spriteById(int id); // unnamed sprites, for nesting
     void buildCandidates();
     void findNested(Sprite& s, const SpriteInfo& info, std::span<const Image> images);
+    void findNestedOver(Sprite& s, const SpriteInfo& info, std::span<const Image> images);
     bool upload(const Image& img, Region& out); // a trimmed frame into the atlas
     bool place(int w, int h, int& page, int& x, int& y);
     int newPage();
