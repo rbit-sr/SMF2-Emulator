@@ -709,7 +709,7 @@ protected:
         frame = action + 3 + lr;
     }
 
-    void checkCol(Layer* L) override { probeBox(L, red_); }
+    void checkCol(Layer* L) override { probeBox(L, red_ && slide == 0); } // no ledge stop while sliding
 
     void touch(Entity& obj) override
     {

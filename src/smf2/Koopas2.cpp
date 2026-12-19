@@ -338,7 +338,7 @@ protected:
         frame = action + 3 + lr;
     }
 
-    void checkCol(Layer* L) override { probeBox(L, !rex_); }
+    void checkCol(Layer* L) override { probeBox(L, !rex_ && slide == 0); } // no ledge stop while sliding
 
     void touch(Entity& obj) override
     {
